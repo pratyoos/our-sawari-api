@@ -1,0 +1,114 @@
+name: our-sawari
+
+x-service: &service
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    rabbitmq: { condition: service_healthy }
+    valkey: { condition: service_healthy }
+
+x-env: &env
+  PORT: "8080"
+  VALKEY_ADDR: valkey:6379
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:?}:${RABBITMQ_PASSWORD:?}@rabbitmq:5672/
+  JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+
+services:
+  # The only service reachable from outside the Docker network.
+  gateway:
+    build: { context: ., dockerfile: services/gateway/Dockerfile }
+    restart: unless-stopped
+    ports: ["${GATEWAY_PORT:-8080}:8080"]
+    environment:
+      <<: *env
+      IDENTITY_URL: http://identity:8080
+      DISPATCH_URL: http://dispatch:8080
+      FOOD_URL: http://food:8080
+      COMMS_URL: http://comms:8080
+    depends_on:
+      valkey: { condition: service_healthy }
+      identity: { condition: service_healthy }
+      dispatch: { condition: service_healthy }
+      food: { condition: service_healthy }
+      comms: { condition: service_healthy }
+
+  identity:
+    <<: *service
+    build: { context: ., dockerfile: services/identity/Dockerfile }
+    environment:
+      <<: *env
+      IDENTITY_DATABASE_URL: postgres://identity:${IDENTITY_DB_PASSWORD:?}@postgres:5432/sawari?sslmode=disable
+
+  dispatch:
+    <<: *service
+    build: { context: ., dockerfile: services/dispatch/Dockerfile }
+    environment:
+      <<: *env
+      DISPATCH_DATABASE_URL: postgres://dispatch:${DISPATCH_DB_PASSWORD:?}@postgres:5432/sawari?sslmode=disable
+      CLOUDINARY_URL: ${CLOUDINARY_URL:-}
+
+  food:
+    <<: *service
+    build: { context: ., dockerfile: services/food/Dockerfile }
+    environment:
+      <<: *env
+      FOOD_DATABASE_URL: postgres://food:${FOOD_DB_PASSWORD:?}@postgres:5432/sawari?sslmode=disable
+      CLOUDINARY_URL: ${CLOUDINARY_URL:-}
+
+  comms:
+    <<: *service
+    build: { context: ., dockerfile: services/comms/Dockerfile }
+    environment:
+      <<: *env
+      COMMS_DATABASE_URL: postgres://comms:${COMMS_DB_PASSWORD:?}@postgres:5432/sawari?sslmode=disable
+
+  postgres:
+    # Multi-arch PostGIS build; the official postgis/postgis image has no arm64.
+    image: imresamu/postgis:18-3.6-alpine
+    restart: unless-stopped
+    # Localhost only, so goose can run migrations from the host.
+    ports: ["127.0.0.1:${POSTGRES_PORT:-5433}:5432"]
+    environment:
+      POSTGRES_DB: sawari
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?}
+      DISPATCH_DB_PASSWORD: ${DISPATCH_DB_PASSWORD:?}
+      FOOD_DB_PASSWORD: ${FOOD_DB_PASSWORD:?}
+      COMMS_DB_PASSWORD: ${COMMS_DB_PASSWORD:?}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./deploy/postgres/init.sh:/docker-entrypoint-initdb.d/20-services.sh:ro
+    healthcheck:
+      # TCP, because the temporary server used during init only listens on a socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "sawari"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    restart: unless-stopped
+    hostname: rabbitmq # keeps the data directory name stable
+    ports: ["127.0.0.1:15672:15672"] # management UI
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?}
+    volumes: ["rabbitmq-data:/var/lib/rabbitmq"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  valkey:
+    image: valkey/valkey:9-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
